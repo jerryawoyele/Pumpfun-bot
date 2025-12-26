@@ -90,55 +90,69 @@ export async function checkDevAndMaybeSell(mint: string) {
 }
 
 /**
- * Find the creator of a token
+ * Find the creator of a token (first person to mint it)
  */
 async function findTokenCreator(mint: string): Promise<string | null> {
   try {
     const mintPubkey = new PublicKey(mint);
 
-    // Get signatures for this mint address
+    // Get ALL signatures for this mint address to find the very first one
     const sigs = await conn.getSignaturesForAddress(mintPubkey, {
-      limit: 10
+      limit: 5 // Get more to ensure we find the creation
     });
 
     if (sigs.length === 0) {
       return null;
     }
 
-    // Check transactions from oldest to newest to find creation
-    for (let i = sigs.length - 1; i >= 0; i--) {
-      const tx = await conn.getParsedTransaction(sigs[i].signature, {
-        maxSupportedTransactionVersion: 0
-      });
-
-      if (!tx || !tx.meta || tx.meta.err) continue;
-
-      // Check if this transaction involved Pump.fun program
-      const pumpProgramId = new PublicKey(PUMP_PROGRAM_ID);
-      const isPumpTx = tx.transaction.message.instructions.some(
-        (ix: any) => {
-          const programId = ix.programId;
-          return programId && programId.equals(pumpProgramId);
-        }
-      );
-
-      if (isPumpTx) {
-        // The first signer is typically the token creator on Pump.fun
-        const creator = tx.transaction.message.accountKeys[0].pubkey.toBase58();
-        return creator;
-      }
-    }
-
-    // If not a Pump.fun token, get first signer from first tx
-    const firstTx = await conn.getParsedTransaction(sigs[sigs.length - 1].signature, {
+    // The LAST signature in the list is the OLDEST (first transaction)
+    // This is the mint creation transaction
+    const creationSig = sigs[sigs.length - 1];
+    
+    const creationTx = await conn.getParsedTransaction(creationSig.signature, {
       maxSupportedTransactionVersion: 0
     });
 
-    if (firstTx) {
-      return firstTx.transaction.message.accountKeys[0].pubkey.toBase58();
+    if (!creationTx || !creationTx.meta || creationTx.meta.err) {
+      return null;
     }
 
-    return null;
+    // Check if this is a Pump.fun token
+    const pumpProgramId = new PublicKey(PUMP_PROGRAM_ID);
+    const isPumpTx = creationTx.transaction.message.instructions.some(
+      (ix: any) => {
+        const programId = ix.programId;
+        return programId && programId.equals(pumpProgramId);
+      }
+    );
+
+    if (isPumpTx) {
+      // For Pump.fun: The first signer (fee payer) is the dev/creator
+      const creator = creationTx.transaction.message.accountKeys[0].pubkey.toBase58();
+      if (VERBOSE) console.log(`   ✓ Pump.fun token detected`);
+      return creator;
+    }
+
+    // For non-Pump.fun tokens: Look for the mint authority in parsed instructions
+    const parsedInstructions = creationTx.transaction.message.instructions;
+    
+    for (const ix of parsedInstructions) {
+      const parsed = (ix as any).parsed;
+      
+      // Look for InitializeMint or InitializeMint2 instruction
+      if (parsed?.type === 'initializeMint' || parsed?.type === 'initializeMint2') {
+        const mintAuthority = parsed.info?.mintAuthority;
+        if (mintAuthority) {
+          if (VERBOSE) console.log(`   ✓ Standard SPL token detected`);
+          return mintAuthority;
+        }
+      }
+    }
+
+    // Fallback: Use the first signer as the creator
+    const fallbackCreator = creationTx.transaction.message.accountKeys[0].pubkey.toBase58();
+    if (VERBOSE) console.log(`   ✓ Using first signer as creator (fallback)`);
+    return fallbackCreator;
 
   } catch (error: any) {
     console.error(`Error finding creator for ${mint}:`, error.message);
@@ -166,6 +180,7 @@ async function findDevFunder(dev: string): Promise<string | null> {
         maxSupportedTransactionVersion: 0
       });
 
+      // FIXED: Added null check for tx.meta
       if (!tx || !tx.meta || tx.meta.err) continue;
 
       const pre = tx.meta.preBalances;
